@@ -163,6 +163,9 @@ pub struct PathStats {
     pub congestion_cuts_undone: u64,
     /// Times the path under the connection changed (`Connection::path_changed`)
     pub path_changes: u64,
+    /// Times ack-eliciting data in flight went 3 PTO with no acknowledgement
+    /// progress (`Event::AckStalled`)
+    pub ack_stalls: u64,
 }
 
 /// Connection statistics

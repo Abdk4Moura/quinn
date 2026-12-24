@@ -604,6 +604,56 @@ impl Connection {
         conn.wake();
     }
 
+    /// How many times ack-eliciting data in flight on this connection went
+    /// 3 probe timeouts with no acknowledgement progress, so far. See
+    /// [`proto::Event::AckStalled`].
+    pub fn ack_stalls(&self) -> u64 {
+        self.0.state.lock("ack_stalls").ack_stalls
+    }
+
+    /// Wait until the stall count from [`Connection::ack_stalls`] exceeds
+    /// `seen`, and return the new count
+    ///
+    /// A stall is ack-eliciting data in flight with no acknowledgement
+    /// progress for 3 probe timeouts (see [`proto::Event::AckStalled`]): the
+    /// path under the connection stopped carrying it, usually well before the
+    /// idle timeout says so. One stall is counted per episode; the next needs
+    /// an ack that makes progress or a [`Connection::path_changed`] first.
+    ///
+    /// Returns at once if the count already exceeds `seen`, so a stall that
+    /// happens between two calls is never missed. Passing back the returned
+    /// count waits for the next one:
+    ///
+    /// ```no_run
+    /// # async fn watch(conn: quinn::Connection) {
+    /// let mut seen = conn.ack_stalls();
+    /// while let Ok(count) = conn.ack_stalled(seen).await {
+    ///     seen = count;
+    ///     // switch the path, then conn.path_changed()
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// Fails with the reason once the connection is closed and the count
+    /// does not exceed `seen`.
+    pub async fn ack_stalled(&self, seen: u64) -> Result<u64, ConnectionError> {
+        loop {
+            {
+                let conn = self.0.state.lock("ack_stalled");
+                if conn.ack_stalls > seen {
+                    return Ok(conn.ack_stalls);
+                }
+                if let Some(error) = conn.error.as_ref() {
+                    return Err(error.clone());
+                }
+                // Construct the future while the lock is held so a stall
+                // signaled right after the lock is released still wakes it.
+                self.0.shared.ack_stalled.notified()
+            }
+            .await;
+        }
+    }
+
     /// Update traffic keys spontaneously
     ///
     /// This primarily exists for testing purposes.
@@ -922,6 +972,7 @@ impl ConnectionRef {
                 blocked_readers: FxHashMap::default(),
                 stopped: FxHashMap::default(),
                 error: None,
+                ack_stalls: 0,
                 io_poller: socket.clone().create_io_poller(),
                 socket,
                 runtime,
@@ -984,6 +1035,9 @@ pub(crate) struct Shared {
     stream_incoming: [Notify; 2],
     datagram_received: Notify,
     datagrams_unblocked: Notify,
+    /// Notified when ack-eliciting data in flight stalls, and when the
+    /// connection closes
+    ack_stalled: Notify,
     closed: Notify,
     /// Number of live handles that can used to initiate or handle I/O; excludes the driver
     ref_count: AtomicUsize,
@@ -1005,6 +1059,8 @@ pub(crate) struct State {
     pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
     /// Always set to Some before the connection becomes drained
     pub(crate) error: Option<ConnectionError>,
+    /// `proto::Event::AckStalled` events seen so far
+    ack_stalls: u64,
     socket: Arc<dyn AsyncUdpSocket>,
     io_poller: Pin<Box<dyn UdpPoller>>,
     runtime: Arc<dyn Runtime>,
@@ -1161,6 +1217,10 @@ impl State {
                 DatagramsUnblocked => {
                     shared.datagrams_unblocked.notify_waiters();
                 }
+                AckStalled => {
+                    self.ack_stalls += 1;
+                    shared.ack_stalled.notify_waiters();
+                }
                 Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.blocked_readers),
                 Stream(StreamEvent::Available { dir }) => {
                     // Might mean any number of streams are ready, so we wake up everyone
@@ -1243,6 +1303,7 @@ impl State {
             let _ = x.send(false);
         }
         wake_all_notify(&mut self.stopped);
+        shared.ack_stalled.notify_waiters();
         shared.closed.notify_waiters();
     }
 

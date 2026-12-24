@@ -216,6 +216,9 @@ pub struct Connection {
     //
     /// The number of times a PTO has been sent without receiving an ack.
     pto_count: u32,
+    /// Whether `Event::AckStalled` went out since the last ack that made
+    /// progress or the last path change
+    ack_stall_reported: bool,
 
     //
     // Congestion Control
@@ -337,6 +340,7 @@ impl Connection {
             )),
 
             pto_count: 0,
+            ack_stall_reported: false,
 
             app_limited: false,
             receiving_ecn: false,
@@ -1438,6 +1442,7 @@ impl Connection {
         }
         self.stats.path.path_changes += 1;
         self.pto_count = 0;
+        self.ack_stall_reported = false;
         self.set_loss_detection_timer(now);
     }
 
@@ -1573,6 +1578,7 @@ impl Connection {
 
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
+            self.ack_stall_reported = false;
         }
 
         // Explicit congestion notification
@@ -1703,6 +1709,23 @@ impl Connection {
         };
         self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
         self.pto_count = self.pto_count.saturating_add(1);
+        // The second consecutive probe timeout with no ack in between comes
+        // 1 + 2 = 3 PTO after the last ack-eliciting packet (RFC 9002 6.2.1
+        // doubles the timeout): the path under the connection stopped carrying
+        // what is in flight. Only for application data once the handshake is
+        // over: Initial and Handshake probes are the handshake's own
+        // retransmissions, and a path is only switched under a connection
+        // that carries data.
+        if self.pto_count >= ACK_STALL_PTO_COUNT
+            && !self.ack_stall_reported
+            && space == SpaceId::Data
+            && !self.state.is_handshake()
+            && self.path.in_flight.ack_eliciting > 0
+        {
+            self.ack_stall_reported = true;
+            self.stats.path.ack_stalls += 1;
+            self.events.push_back(Event::AckStalled);
+        }
         self.set_loss_detection_timer(now);
     }
 
@@ -1995,7 +2018,7 @@ impl Connection {
     }
 
     /// Probe Timeout
-    fn pto(&self, space: SpaceId) -> Duration {
+    pub(crate) fn pto(&self, space: SpaceId) -> Duration {
         let max_ack_delay = match space {
             SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
             SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
@@ -4105,6 +4128,17 @@ pub enum Event {
     DatagramReceived,
     /// One or more application datagrams have been sent after blocking
     DatagramsUnblocked,
+    /// Ack-eliciting data has been in flight with no acknowledgement
+    /// progress for 3 probe timeouts
+    ///
+    /// Emitted when the second consecutive probe timeout fires for
+    /// application data, which is 1 + 2 = 3 PTO after the last ack-eliciting
+    /// packet as the timeout backs off (RFC 9002 section 6.2). Once per stall:
+    /// the next one needs an ack that makes progress or a
+    /// [`Connection::path_changed`] first. A connection with nothing
+    /// ack-eliciting in flight never emits it. Counted in
+    /// [`PathStats::ack_stalls`].
+    AckStalled,
 }
 
 fn get_max_ack_delay(params: &TransportParameters) -> Duration {
@@ -4113,6 +4147,10 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+
+/// Consecutive probe timeouts after which in-flight data counts as stalled:
+/// the second one fires 1 + 2 = 3 PTO after the last ack-eliciting packet
+const ACK_STALL_PTO_COUNT: u32 = 2;
 
 /// Minimal remaining size to allow packet coalescing, excluding cryptographic tag
 ///

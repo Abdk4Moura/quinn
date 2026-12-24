@@ -30,6 +30,7 @@ use crate::{
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     crypto::rustls::QuicServerConfig,
     frame::FrameStruct,
+    packet::SpaceId,
     transport_parameters::TransportParameters,
 };
 mod util;
@@ -586,6 +587,144 @@ fn a_connection_that_never_idles_out_outlives_a_long_silence() {
     pair.client_send(client_ch, s).write(b"after").unwrap();
     pair.drive();
     assert!(pair.server_streams(server_ch).accept(Dir::Uni).is_some(), "the stream crossed after the silence");
+}
+
+/// Drives the client alone while every datagram it sends is dropped, until
+/// the client has nothing to do before `until`. Returns the times at which
+/// it emitted `Event::AckStalled`.
+fn blackout(pair: &mut Pair, client_ch: ConnectionHandle, until: Instant) -> Vec<Instant> {
+    let mut stalls = Vec::new();
+    loop {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+            if matches!(event, Event::AckStalled) {
+                stalls.push(pair.time);
+            }
+        }
+        match pair.client.next_wakeup() {
+            Some(t) if t <= until => pair.time = pair.time.max(t),
+            _ => return stalls,
+        }
+    }
+}
+
+/// Collects the `Event::AckStalled` events the client emitted so far.
+fn stalls_emitted(pair: &mut Pair, client_ch: ConnectionHandle) -> usize {
+    let mut stalls = 0;
+    while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+        if matches!(event, Event::AckStalled) {
+            stalls += 1;
+        }
+    }
+    stalls
+}
+
+/// Writes a stream's worth of data on the client and returns when it went.
+fn send_some(pair: &mut Pair, client_ch: ConnectionHandle) -> Instant {
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[42; 8 * 1024])
+        .unwrap();
+    pair.time
+}
+
+/// Data in flight whose packets all vanish signals a stall once, at the
+/// second consecutive probe timeout (3 PTO after it went), and not again
+/// while the same blackout goes on.
+#[test]
+fn in_flight_data_with_no_ack_progress_for_3_pto_signals_a_stall_once() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    let pto = pair.client_conn_mut(client_ch).pto(SpaceId::Data);
+    let start = send_some(&mut pair, client_ch);
+    let stalls = blackout(&mut pair, client_ch, start + pto * 40);
+    assert_eq!(stalls.len(), 1, "one stall per episode, got {stalls:?}");
+    let after = stalls[0] - start;
+    assert!(after >= pto * 2, "stalled after {after:?}, PTO {pto:?}");
+    assert!(after <= pto * 7 / 2, "stalled after {after:?}, PTO {pto:?}");
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.ack_stalls, 1);
+}
+
+/// Once acks make progress again the episode is over: a new blackout
+/// signals a new stall.
+#[test]
+fn a_stall_after_acks_resumed_is_a_new_episode() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    let pto = pair.client_conn_mut(client_ch).pto(SpaceId::Data);
+    let start = send_some(&mut pair, client_ch);
+    assert_eq!(blackout(&mut pair, client_ch, start + pto * 4).len(), 1);
+    // Delivery resumes: the data and the server's acks go through.
+    pair.drive();
+    assert_eq!(stalls_emitted(&mut pair, client_ch), 0);
+    assert_eq!(pair.client_conn_mut(client_ch).bytes_in_flight(), 0);
+    let pto = pair.client_conn_mut(client_ch).pto(SpaceId::Data);
+    let start = send_some(&mut pair, client_ch);
+    let stalls = blackout(&mut pair, client_ch, start + pto * 40);
+    assert_eq!(
+        stalls.len(),
+        1,
+        "a new blackout is a new stall, got {stalls:?}"
+    );
+    assert!(stalls[0] - start >= pto * 2);
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.ack_stalls, 2);
+}
+
+/// A connection with nothing ack-eliciting in flight never signals a
+/// stall, however long nothing arrives.
+#[test]
+fn an_idle_connection_never_signals_a_stall() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    assert_eq!(stalls_emitted(&mut pair, client_ch), 0);
+    let start = pair.time;
+    assert!(blackout(&mut pair, client_ch, start + Duration::from_secs(10)).is_empty());
+    let conn = pair.client_conn_mut(client_ch);
+    assert!(!conn.is_closed());
+    assert_eq!(conn.stats().path.ack_stalls, 0);
+}
+
+/// A path change starts a fresh episode: data still not acknowledged on
+/// the new path signals a stall of its own, 3 of the new path's PTO after
+/// the change.
+#[test]
+fn a_path_change_starts_a_new_stall_episode() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    let pto = pair.client_conn_mut(client_ch).pto(SpaceId::Data);
+    let start = send_some(&mut pair, client_ch);
+    assert_eq!(blackout(&mut pair, client_ch, start + pto * 4).len(), 1);
+    // Without a change the episode goes on silently.
+    let now = pair.time;
+    assert!(blackout(&mut pair, client_ch, now + pto * 4).is_empty());
+    let changed = pair.time;
+    pair.client_conn_mut(client_ch).path_changed(changed);
+    let new_pto = pair.client_conn_mut(client_ch).pto(SpaceId::Data);
+    let stalls = blackout(&mut pair, client_ch, changed + new_pto * 4);
+    assert_eq!(
+        stalls.len(),
+        1,
+        "the new path stalls on its own, got {stalls:?}"
+    );
+    let after = stalls[0] - changed;
+    assert!(
+        after >= new_pto * 2,
+        "stalled after {after:?}, PTO {new_pto:?}"
+    );
+    assert!(
+        after <= new_pto * 7 / 2,
+        "stalled after {after:?}, PTO {new_pto:?}"
+    );
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.ack_stalls, 2);
 }
 
 #[test]
@@ -1259,6 +1398,11 @@ fn idle_timeout() {
     }
 
     assert!(pair.time - start < Duration::from_millis(2 * IDLE_TIMEOUT));
+    // The unanswered ping stalls 3 PTO in, before the idle timeout.
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::AckStalled)
+    );
     assert_matches!(
         pair.client_conn_mut(client_ch).poll(),
         Some(Event::ConnectionLost {

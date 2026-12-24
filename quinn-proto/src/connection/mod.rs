@@ -219,6 +219,9 @@ pub struct Connection {
     /// Whether `Event::AckStalled` went out since the last ack that made
     /// progress or the last path change
     ack_stall_reported: bool,
+    /// Whether `Event::AckOverdue` went out since the last ack that made
+    /// progress or the last path change
+    ack_overdue_reported: bool,
 
     //
     // Congestion Control
@@ -341,6 +344,7 @@ impl Connection {
 
             pto_count: 0,
             ack_stall_reported: false,
+            ack_overdue_reported: false,
 
             app_limited: false,
             receiving_ecn: false,
@@ -1443,6 +1447,7 @@ impl Connection {
         self.stats.path.path_changes += 1;
         self.pto_count = 0;
         self.ack_stall_reported = false;
+        self.ack_overdue_reported = false;
         self.set_loss_detection_timer(now);
     }
 
@@ -1579,6 +1584,7 @@ impl Connection {
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
             self.ack_stall_reported = false;
+            self.ack_overdue_reported = false;
         }
 
         // Explicit congestion notification
@@ -1709,6 +1715,21 @@ impl Connection {
         };
         self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
         self.pto_count = self.pto_count.saturating_add(1);
+        // The first probe timeout with application data in flight: no ack
+        // came within the PTO of the last ack-eliciting packet, the first
+        // sign that the path stopped carrying (RFC 9002 6.2). A slow path
+        // gives it too, so it is a suspicion to act on without giving the
+        // path up; the stall below is the verdict.
+        if self.pto_count >= ACK_OVERDUE_PTO_COUNT
+            && !self.ack_overdue_reported
+            && space == SpaceId::Data
+            && !self.state.is_handshake()
+            && self.path.in_flight.ack_eliciting > 0
+        {
+            self.ack_overdue_reported = true;
+            self.stats.path.ack_overdues += 1;
+            self.events.push_back(Event::AckOverdue);
+        }
         // The second consecutive probe timeout with no ack in between comes
         // 1 + 2 = 3 PTO after the last ack-eliciting packet (RFC 9002 6.2.1
         // doubles the timeout): the path under the connection stopped carrying
@@ -4139,6 +4160,15 @@ pub enum Event {
     /// ack-eliciting in flight never emits it. Counted in
     /// [`PathStats::ack_stalls`].
     AckStalled,
+    /// Ack-eliciting data has been in flight with no acknowledgement
+    /// progress for 1 probe timeout
+    ///
+    /// Emitted when the probe timeout first fires for application data with
+    /// ack-eliciting packets in flight: the first sign that the path stopped
+    /// carrying them, which a slow path gives as well. Once per episode, as
+    /// [`Event::AckStalled`], which follows 2 PTO later if no acknowledgement
+    /// makes progress. Counted in [`PathStats::ack_overdues`].
+    AckOverdue,
 }
 
 fn get_max_ack_delay(params: &TransportParameters) -> Duration {
@@ -4151,6 +4181,10 @@ const MAX_BACKOFF_EXPONENT: u32 = 16;
 /// Consecutive probe timeouts after which in-flight data counts as stalled:
 /// the second one fires 1 + 2 = 3 PTO after the last ack-eliciting packet
 const ACK_STALL_PTO_COUNT: u32 = 2;
+
+/// Consecutive probe timeouts after which in-flight data counts as overdue:
+/// the first fires 1 PTO after the last ack-eliciting packet
+const ACK_OVERDUE_PTO_COUNT: u32 = 1;
 
 /// Minimal remaining size to allow packet coalescing, excluding cryptographic tag
 ///

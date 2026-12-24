@@ -727,6 +727,92 @@ fn a_path_change_starts_a_new_stall_episode() {
     assert_eq!(pair.client_conn_mut(client_ch).stats().path.ack_stalls, 2);
 }
 
+/// Drives the client alone while every datagram it sends is dropped, until
+/// the client has nothing to do before `until`. Returns the times at which
+/// it emitted `Event::AckOverdue` and `Event::AckStalled`.
+fn blackout_signals(pair: &mut Pair, client_ch: ConnectionHandle, until: Instant) -> (Vec<Instant>, Vec<Instant>) {
+    let (mut overdue, mut stalled) = (Vec::new(), Vec::new());
+    loop {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+            match event {
+                Event::AckOverdue => overdue.push(pair.time),
+                Event::AckStalled => stalled.push(pair.time),
+                _ => {}
+            }
+        }
+        match pair.client.next_wakeup() {
+            Some(t) if t <= until => pair.time = pair.time.max(t),
+            _ => return (overdue, stalled),
+        }
+    }
+}
+
+/// Data in flight whose packets all vanish is overdue once, at the first
+/// probe timeout (1 PTO after it went), before it stalls, and not again
+/// while the same blackout goes on.
+#[test]
+fn in_flight_data_with_no_ack_progress_for_1_pto_is_overdue_once_before_it_stalls() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    let pto = pair.client_conn_mut(client_ch).pto(SpaceId::Data);
+    let start = send_some(&mut pair, client_ch);
+    let (overdue, stalled) = blackout_signals(&mut pair, client_ch, start + pto * 40);
+    assert_eq!(overdue.len(), 1, "one overdue per episode, got {overdue:?}");
+    assert_eq!(stalled.len(), 1, "one stall per episode, got {stalled:?}");
+    let after = overdue[0] - start;
+    assert!(after >= pto, "overdue after {after:?}, PTO {pto:?}");
+    assert!(after < pto * 2, "overdue after {after:?}, PTO {pto:?}");
+    assert!(overdue[0] < stalled[0], "overdue at {overdue:?}, stalled at {stalled:?}");
+    let stats = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!((stats.ack_overdues, stats.ack_stalls), (1, 1));
+}
+
+/// Once acks make progress, or the path changed, the episode is over: data
+/// lost again is overdue again.
+#[test]
+fn ack_progress_or_a_path_change_starts_a_new_overdue_episode() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    let pto = pair.client_conn_mut(client_ch).pto(SpaceId::Data);
+    let start = send_some(&mut pair, client_ch);
+    assert_eq!(blackout_signals(&mut pair, client_ch, start + pto * 3 / 2).0.len(), 1);
+    // Delivery resumes: the data and the server's acks go through.
+    pair.drive();
+    assert_eq!(pair.client_conn_mut(client_ch).bytes_in_flight(), 0);
+    let pto = pair.client_conn_mut(client_ch).pto(SpaceId::Data);
+    let start = send_some(&mut pair, client_ch);
+    let (overdue, _) = blackout_signals(&mut pair, client_ch, start + pto * 3 / 2);
+    assert_eq!(overdue.len(), 1, "a new blackout is overdue anew, got {overdue:?}");
+    let changed = pair.time;
+    pair.client_conn_mut(client_ch).path_changed(changed);
+    let new_pto = pair.client_conn_mut(client_ch).pto(SpaceId::Data);
+    let (overdue, _) = blackout_signals(&mut pair, client_ch, changed + new_pto * 3 / 2);
+    assert_eq!(overdue.len(), 1, "the new path is overdue on its own, got {overdue:?}");
+    assert!(overdue[0] - changed >= new_pto);
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.ack_overdues, 3);
+}
+
+/// A connection with nothing ack-eliciting in flight is never overdue,
+/// however long nothing arrives.
+#[test]
+fn an_idle_connection_is_never_overdue() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    while pair.client_conn_mut(client_ch).poll().is_some() {}
+    let start = pair.time;
+    let (overdue, stalled) = blackout_signals(&mut pair, client_ch, start + Duration::from_secs(10));
+    assert!(overdue.is_empty() && stalled.is_empty(), "overdue {overdue:?}, stalled {stalled:?}");
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.ack_overdues, 0);
+}
+
 #[test]
 fn high_latency_handshake() {
     let _guard = subscribe();
@@ -1398,7 +1484,12 @@ fn idle_timeout() {
     }
 
     assert!(pair.time - start < Duration::from_millis(2 * IDLE_TIMEOUT));
-    // The unanswered ping stalls 3 PTO in, before the idle timeout.
+    // The unanswered ping is overdue 1 PTO in and stalls 3 PTO in, before
+    // the idle timeout.
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::AckOverdue)
+    );
     assert_matches!(
         pair.client_conn_mut(client_ch).poll(),
         Some(Event::AckStalled)

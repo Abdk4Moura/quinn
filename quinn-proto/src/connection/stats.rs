@@ -166,6 +166,9 @@ pub struct PathStats {
     /// Times ack-eliciting data in flight went 3 PTO with no acknowledgement
     /// progress (`Event::AckStalled`)
     pub ack_stalls: u64,
+    /// Times ack-eliciting data in flight went 1 PTO with no acknowledgement
+    /// progress (`Event::AckOverdue`)
+    pub ack_overdues: u64,
 }
 
 /// Connection statistics

@@ -654,6 +654,40 @@ impl Connection {
         }
     }
 
+    /// How many times ack-eliciting data in flight on this connection went
+    /// 1 probe timeout with no acknowledgement progress, so far. See
+    /// [`proto::Event::AckOverdue`].
+    pub fn ack_overdues(&self) -> u64 {
+        self.0.state.lock("ack_overdues").ack_overdues
+    }
+
+    /// Wait until the count from [`Connection::ack_overdues`] exceeds `seen`,
+    /// and return the new count
+    ///
+    /// Data is overdue when ack-eliciting packets went 1 probe timeout with no
+    /// acknowledgement progress (see [`proto::Event::AckOverdue`]): the first
+    /// sign that the path stopped carrying them, which a slow path gives too.
+    /// Waits as [`Connection::ack_stalled`] does: at once when the count
+    /// already exceeds `seen`, and failing with the reason once the
+    /// connection is closed and it does not.
+    pub async fn ack_overdue(&self, seen: u64) -> Result<u64, ConnectionError> {
+        loop {
+            {
+                let conn = self.0.state.lock("ack_overdue");
+                if conn.ack_overdues > seen {
+                    return Ok(conn.ack_overdues);
+                }
+                if let Some(error) = conn.error.as_ref() {
+                    return Err(error.clone());
+                }
+                // Construct the future while the lock is held so an overdue
+                // signaled right after the lock is released still wakes it.
+                self.0.shared.ack_stalled.notified()
+            }
+            .await;
+        }
+    }
+
     /// Update traffic keys spontaneously
     ///
     /// This primarily exists for testing purposes.
@@ -973,6 +1007,7 @@ impl ConnectionRef {
                 stopped: FxHashMap::default(),
                 error: None,
                 ack_stalls: 0,
+                ack_overdues: 0,
                 io_poller: socket.clone().create_io_poller(),
                 socket,
                 runtime,
@@ -1035,8 +1070,8 @@ pub(crate) struct Shared {
     stream_incoming: [Notify; 2],
     datagram_received: Notify,
     datagrams_unblocked: Notify,
-    /// Notified when ack-eliciting data in flight stalls, and when the
-    /// connection closes
+    /// Notified when ack-eliciting data in flight is overdue or stalls, and
+    /// when the connection closes
     ack_stalled: Notify,
     closed: Notify,
     /// Number of live handles that can used to initiate or handle I/O; excludes the driver
@@ -1061,6 +1096,8 @@ pub(crate) struct State {
     pub(crate) error: Option<ConnectionError>,
     /// `proto::Event::AckStalled` events seen so far
     ack_stalls: u64,
+    /// `proto::Event::AckOverdue` events seen so far
+    ack_overdues: u64,
     socket: Arc<dyn AsyncUdpSocket>,
     io_poller: Pin<Box<dyn UdpPoller>>,
     runtime: Arc<dyn Runtime>,
@@ -1219,6 +1256,10 @@ impl State {
                 }
                 AckStalled => {
                     self.ack_stalls += 1;
+                    shared.ack_stalled.notify_waiters();
+                }
+                AckOverdue => {
+                    self.ack_overdues += 1;
                     shared.ack_stalled.notify_waiters();
                 }
                 Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.blocked_readers),

@@ -417,7 +417,7 @@ impl BlackHoleDetector {
         let end_last_burst = self
             .current_loss_burst
             .as_ref()
-            .is_some_and(|current| pn - current.latest_non_probe != 1);
+            .is_some_and(|current| pn.checked_sub(current.latest_non_probe) != Some(1));
 
         if end_last_burst {
             self.finish_loss_burst();

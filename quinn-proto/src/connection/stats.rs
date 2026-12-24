@@ -155,6 +155,12 @@ pub struct PathStats {
     pub black_holes_detected: u64,
     /// Largest UDP payload size the path currently supports
     pub current_mtu: u16,
+    /// Packets declared lost and acknowledged afterwards: reordered, not lost
+    pub spurious_losses: u64,
+    /// Congestion events in which the controller cut its window for lost data packets
+    pub congestion_cuts: u64,
+    /// Of those, the cuts undone because every loss behind them was spurious
+    pub congestion_cuts_undone: u64,
 }
 
 /// Connection statistics

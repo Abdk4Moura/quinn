@@ -60,6 +60,7 @@ mod packet_crypto;
 use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
+mod reordering;
 pub use paths::RttEstimator;
 use paths::{PathData, PathResponses};
 
@@ -1463,6 +1464,10 @@ impl Connection {
             }
         }
 
+        if space == SpaceId::Data {
+            self.on_spurious(now, &ack);
+        }
+
         if newly_acked.is_empty() {
             return Ok(());
         }
@@ -1568,6 +1573,7 @@ impl Connection {
             Ok(false) => {}
             Ok(true) => {
                 self.stats.path.congestion_events += 1;
+                self.path.reordering.congestion_marked();
                 self.path
                     .congestion
                     .on_congestion_event(now, largest_sent_time, false, 0);
@@ -1660,12 +1666,30 @@ impl Connection {
         let mut lost_packets = Vec::<u64>::new();
         let mut lost_mtu_probe = None;
         let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
-        let rtt = self.path.rtt.conservative();
-        let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
+        let loss_delay = cmp::max(
+            self.path
+                .reordering
+                .loss_delay(&self.path.rtt, self.config.time_threshold),
+            TIMER_GRANULARITY,
+        );
 
         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
-        let packet_threshold = self.config.packet_threshold as u64;
+        let packet_threshold = self
+            .path
+            .reordering
+            .packet_threshold(self.config.packet_threshold);
+        if pn_space == SpaceId::Data {
+            let pto = self.pto(SpaceId::Data);
+            let real = self.path.reordering.expire(now, pto);
+            for &(pn, size) in &real {
+                self.path.mtud.on_non_probe_lost(pn, size);
+            }
+            if !real.is_empty() {
+                self.check_black_hole(now);
+            }
+        }
         let mut size_of_lost_packets = 0u64;
+        let mut lost_data = Vec::new();
 
         // InPersistentCongestion: Determine if all packets in the time period before the newest
         // lost packet, including the edges, are marked lost. PTO computation must always
@@ -1697,6 +1721,11 @@ impl Connection {
                 } else {
                     lost_packets.push(packet);
                     size_of_lost_packets += info.size as u64;
+                    lost_data.push(reordering::Declared {
+                        pn: packet,
+                        ack_eliciting: info.ack_eliciting,
+                        size: info.size,
+                    });
                     if info.ack_eliciting && due_to_ack {
                         match persistent_congestion_start {
                             // Two ACK-eliciting packets lost more than congestion_period apart, with no
@@ -1755,30 +1784,35 @@ impl Connection {
                     self.streams.retransmit(frame);
                 }
                 self.spaces[pn_space].pending |= info.retransmits;
-                self.path.mtud.on_non_probe_lost(packet, info.size);
-            }
-
-            if self.path.mtud.black_hole_detected(now) {
-                self.stats.path.black_holes_detected += 1;
-                self.path
-                    .congestion
-                    .on_mtu_update(self.path.mtud.current_mtu());
-                if let Some(max_datagram_size) = self.datagrams().max_size() {
-                    self.datagrams.drop_oversized(max_datagram_size);
+                // A data packet's loss may yet prove reordering: black-hole
+                // detection hears of it once it is confirmed (`reordering`).
+                if pn_space != SpaceId::Data {
+                    self.path.mtud.on_non_probe_lost(packet, info.size);
                 }
             }
+
+            self.check_black_hole(now);
 
             // Don't apply congestion penalty for lost ack-only packets
             let lost_ack_eliciting = old_bytes_in_flight != self.path.in_flight.bytes;
 
+            let mut cut = None;
             if lost_ack_eliciting {
                 self.stats.path.congestion_events += 1;
+                let prior = self.path.congestion.clone_box();
                 self.path.congestion.on_congestion_event(
                     now,
                     largest_lost_sent,
                     in_persistent_congestion,
                     size_of_lost_packets,
                 );
+                cut = Some(prior).filter(|p| self.path.congestion.window() < p.window());
+            }
+            if pn_space == SpaceId::Data {
+                self.stats.path.congestion_cuts += u64::from(cut.is_some());
+                self.path
+                    .reordering
+                    .on_lost(now, &lost_data, cut, in_persistent_congestion);
             }
         }
 
@@ -1788,6 +1822,37 @@ impl Connection {
             self.remove_in_flight(&info);
             self.path.mtud.on_probe_lost();
             self.stats.path.lost_plpmtud_probes += 1;
+        }
+    }
+
+    /// Losses `ack` showed were spurious; when they were every loss behind
+    /// the last cut, the cut is undone (`reordering`): the controller as it
+    /// was before the cut, unless it has since grown past it.
+    fn on_spurious(&mut self, now: Instant, ack: &frame::Ack) {
+        let found = self
+            .path
+            .reordering
+            .on_ack(now, ack.iter(), ack.largest, &self.path.rtt);
+        self.stats.path.spurious_losses += found.losses;
+        if let Some(prior) = found.undo {
+            if prior.window() > self.path.congestion.window() {
+                self.path.congestion = prior;
+                self.stats.path.congestion_cuts_undone += 1;
+            }
+        }
+    }
+
+    /// Black-hole detection over the losses it has heard of: on a black hole
+    /// the MTU falls back to the minimum.
+    fn check_black_hole(&mut self, now: Instant) {
+        if self.path.mtud.black_hole_detected(now) {
+            self.stats.path.black_holes_detected += 1;
+            self.path
+                .congestion
+                .on_mtu_update(self.path.mtud.current_mtu());
+            if let Some(max_datagram_size) = self.datagrams().max_size() {
+                self.datagrams.drop_oversized(max_datagram_size);
+            }
         }
     }
 

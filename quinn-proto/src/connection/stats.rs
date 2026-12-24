@@ -161,6 +161,8 @@ pub struct PathStats {
     pub congestion_cuts: u64,
     /// Of those, the cuts undone because every loss behind them was spurious
     pub congestion_cuts_undone: u64,
+    /// Times the path under the connection changed (`Connection::path_changed`)
+    pub path_changes: u64,
 }
 
 /// Connection statistics

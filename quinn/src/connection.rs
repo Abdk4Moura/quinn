@@ -586,6 +586,16 @@ impl Connection {
         self.0.stable_id()
     }
 
+    /// The network path under this connection changed while the peer's
+    /// address did not: a socket below the endpoint moved its datagrams to
+    /// another validated path. See [`proto::Connection::path_changed`].
+    pub fn path_changed(&self) {
+        let mut conn = self.0.state.lock("path_changed");
+        conn.inner.path_changed(Instant::now());
+        // Retransmissions are queued and the probe timer moved.
+        conn.wake();
+    }
+
     /// Update traffic keys spontaneously
     ///
     /// This primarily exists for testing purposes.

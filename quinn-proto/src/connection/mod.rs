@@ -1383,18 +1383,52 @@ impl Connection {
         self.path.congestion.as_ref()
     }
 
-    /// Resets path-specific settings.
+    /// The network path under this connection changed while the peer's
+    /// address as this connection knows it did not: a socket below the
+    /// endpoint moved the datagrams to another, validated path (RFC 9000
+    /// section 9.4).
     ///
-    /// This will force-reset several subsystems related to a specific network path.
-    /// Currently this is the congestion controller, round-trip estimator, and the MTU
-    /// discovery.
-    ///
-    /// This is useful when it is known the underlying network path has changed and the old
-    /// state of these subsystems is no longer valid or optimal. In this case it might be
-    /// faster or reduce loss to settle on optimal values by restarting from the initial
-    /// configuration in the [`TransportConfig`].
+    /// The new path starts with a fresh congestion controller, round-trip
+    /// estimator and MTU discovery from the [`TransportConfig`], as section
+    /// 9.4 asks. Every packet still in flight on the old path is declared
+    /// lost and its frames are queued for retransmission at once. Those
+    /// packets never counted against the new path's controller, so their
+    /// loss is no congestion signal there, and the probe timeout starts over
+    /// instead of waiting out the old path's backoff.
     pub fn path_changed(&mut self, now: Instant) {
-        self.path.reset(now, &self.config);
+        self.path_counter = self.path_counter.wrapping_add(1);
+        let peer_max_udp_payload_size =
+            u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
+        let mut path = PathData::new(
+            self.path.remote,
+            self.allow_mtud,
+            Some(peer_max_udp_payload_size),
+            self.path_counter,
+            now,
+            &self.config,
+        );
+        path.validated = true;
+        let old = mem::replace(&mut self.path, path);
+        for space in SpaceId::iter() {
+            let swallowed: Vec<u64> = self.spaces[space]
+                .sent_packets
+                .iter()
+                .filter(|(_, info)| info.path_generation == old.generation())
+                .map(|(pn, _)| *pn)
+                .collect();
+            for pn in swallowed {
+                let info = self.spaces[space].take(pn).unwrap(); // safe: collected just above
+                for frame in info.stream_frames {
+                    self.streams.retransmit(frame);
+                }
+                self.spaces[space].pending |= info.retransmits;
+            }
+            self.spaces[space].loss_time = None;
+            self.spaces[space].loss_probes = 0;
+        }
+        self.stats.path.path_changes += 1;
+        self.pto_count = 0;
+        self.set_loss_detection_timer(now);
     }
 
     /// Modify the number of remotely initiated streams that may be concurrently open

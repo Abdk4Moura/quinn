@@ -521,6 +521,45 @@ fn congestion() {
     pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
 }
 
+/// A socket below the endpoint moves the connection to a new path while
+/// the old one swallowed a congestion window of data (RFC 9000 9.4): the new
+/// path starts with a fresh controller and nothing in flight, the swallowed
+/// data goes again at once, and its loss is no congestion event.
+#[test]
+fn a_path_change_starts_fresh_and_resends_what_the_old_path_swallowed() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    let initial = pair.client_conn_mut(client_ch).congestion_window();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    const DATA: usize = 32 * 1024;
+    assert_eq!(pair.client_send(client_ch, s).write(&[42; DATA]).unwrap(), DATA);
+    pair.drive_client();
+    // The old path swallowed all of it.
+    pair.server.inbound.clear();
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    assert!(conn.bytes_in_flight() > 0);
+    let events = conn.stats().path.congestion_events;
+    conn.path_changed(now);
+    let conn = pair.client_conn_mut(client_ch);
+    assert_eq!(conn.bytes_in_flight(), 0, "the old path's packets do not count on the new one");
+    assert_eq!(conn.congestion_window(), initial, "the new path starts with a fresh controller");
+    assert_eq!(conn.stats().path.path_changes, 1);
+    pair.drive();
+    let conn = pair.client_conn_mut(client_ch);
+    assert_eq!(conn.stats().path.congestion_events, events, "the old path's loss is no congestion event");
+    let s = pair.server_streams(server_ch).accept(Dir::Uni).expect("the stream arrived");
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    let mut got = 0;
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        got += chunk.bytes.len();
+    }
+    let _ = chunks.finalize();
+    assert_eq!(got, DATA, "what the old path swallowed went again on the new one");
+}
+
 #[test]
 fn high_latency_handshake() {
     let _guard = subscribe();

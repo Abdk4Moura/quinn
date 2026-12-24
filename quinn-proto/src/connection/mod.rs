@@ -1383,6 +1383,16 @@ impl Connection {
         self.path.congestion.as_ref()
     }
 
+    /// From now on this connection never times out for silence: the
+    /// application ends it, not its peer's quiet. Local only: the peer keeps
+    /// its own idle timer unless it does the same. For a session that must
+    /// outlive any silence of the network under it, keep-alives still running
+    /// to hold NAT mappings open.
+    pub fn never_idle_out(&mut self) {
+        self.idle_timeout = None;
+        self.timers.stop(Timer::Idle);
+    }
+
     /// The network path under this connection changed while the peer's
     /// address as this connection knows it did not: a socket below the
     /// endpoint moved the datagrams to another, validated path (RFC 9000

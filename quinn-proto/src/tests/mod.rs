@@ -560,6 +560,34 @@ fn a_path_change_starts_fresh_and_resends_what_the_old_path_swallowed() {
     assert_eq!(got, DATA, "what the old path swallowed went again on the new one");
 }
 
+/// A connection told never to idle out outlives a silence far longer than
+/// its negotiated idle timeout, and carries data after it.
+#[test]
+fn a_connection_that_never_idles_out_outlives_a_long_silence() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.client_conn_mut(client_ch).never_idle_out();
+    pair.server_conn_mut(server_ch).never_idle_out();
+    // Ten minutes in which nothing arrives either way.
+    for _ in 0..600 {
+        pair.time += Duration::from_secs(1);
+        pair.client.inbound.clear();
+        pair.server.inbound.clear();
+        let now = pair.time;
+        pair.client.drive(now, pair.server.addr);
+        pair.server.drive(now, pair.client.addr);
+        pair.client.inbound.clear();
+        pair.server.inbound.clear();
+    }
+    assert!(!pair.client_conn_mut(client_ch).is_closed(), "the client timed out");
+    assert!(!pair.server_conn_mut(server_ch).is_closed(), "the server timed out");
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(b"after").unwrap();
+    pair.drive();
+    assert!(pair.server_streams(server_ch).accept(Dir::Uni).is_some(), "the stream crossed after the silence");
+}
+
 #[test]
 fn high_latency_handshake() {
     let _guard = subscribe();

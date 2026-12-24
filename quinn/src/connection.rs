@@ -586,6 +586,14 @@ impl Connection {
         self.0.stable_id()
     }
 
+    /// From now on this connection never times out for silence. See
+    /// [`proto::Connection::never_idle_out`].
+    pub fn never_idle_out(&self) {
+        let mut conn = self.0.state.lock("never_idle_out");
+        conn.inner.never_idle_out();
+        conn.wake();
+    }
+
     /// The network path under this connection changed while the peer's
     /// address did not: a socket below the endpoint moved its datagrams to
     /// another validated path. See [`proto::Connection::path_changed`].

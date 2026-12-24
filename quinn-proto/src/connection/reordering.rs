@@ -14,7 +14,7 @@
 //!   MTU black-hole detection hear of it.
 //! - **The window follows it** ([`Reordering::loss_delay`],
 //!   [`Reordering::packet_threshold`]): once reordering is seen, the time
-//!   threshold is the RTT plus `reo_wnd = min(mult * min_rtt / 4, srtt)`, the
+//!   threshold is the RTT plus `reo_wnd = min(mult * srtt / 4, srtt)`, the
 //!   multiplier rising by one per round trip in which a spurious loss was
 //!   found, and the packet threshold is one more than the largest reordering
 //!   distance seen. After [`PERSIST`] loss recoveries with no spurious loss
@@ -100,7 +100,13 @@ impl Reordering {
         if !self.seen {
             return base;
         }
-        let reo_wnd = (rtt.min() / 4)
+        // From the smoothed RTT, not RFC 8985's min_rtt: quinn's minimum is
+        // the connection's lowest sample ever, and a path that got slower
+        // keeps it (a link up before its path was shaped: 0.6 ms from the
+        // handshake on a 200 ms path). Its quarter left no window at all, and
+        // every reordering past 9/8 of the RTT was a loss: 205 spurious losses
+        // in a 1 MB transfer, against 9 with this.
+        let reo_wnd = (rtt.get() / 4)
             .saturating_mul(self.mult.max(1))
             .min(rtt.get());
         base.max(rtt.conservative() + reo_wnd)

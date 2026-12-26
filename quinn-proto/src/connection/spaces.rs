@@ -1117,8 +1117,14 @@ mod test {
         acks.insert_one(5, now);
         // The peer acknowledges the packet that carried that frame.
         acks.subtract_below(10);
-        assert!(acks.ranges().contains(5), "5 was forgotten before any ACK frame reported it");
-        assert!(!acks.ranges().contains(4), "what the frame reported is forgotten");
+        assert!(
+            acks.ranges().contains(5),
+            "5 was forgotten before any ACK frame reported it"
+        );
+        assert!(
+            !acks.ranges().contains(4),
+            "what the frame reported is forgotten"
+        );
         // Once a frame reports it, it may go like the rest.
         acks.acks_sent();
         acks.subtract_below(10);

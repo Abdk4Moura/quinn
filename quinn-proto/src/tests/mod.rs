@@ -1307,6 +1307,62 @@ fn key_update_simple() {
     assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
 }
 
+/// The old keys outlive the reordering the receiver measured on the path.
+/// A receiver that sends only acknowledgements takes few RTT samples, so
+/// its PTO can stay at what the handshake measured long after the path got
+/// slower (tunlion's throughput test: 1.2 ms against a 200 ms path with
+/// +-60 ms of jitter). Three such PTOs after the first packet in the new
+/// key phase it dropped the old keys, and a packet of the old phase that
+/// came 91 ms behind it (the reordering the path had shown all along)
+/// failed to authenticate: a real loss on a path that dropped nothing.
+#[test]
+fn old_keys_outlive_the_reordering_the_receiver_measured() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(b"0").unwrap();
+    pair.drive();
+    let delay = Duration::from_millis(300);
+    // The pair's RTT is the handshake's (no latency), so the receiver's PTO
+    // is tens of milliseconds and three of them end well before `delay`.
+    let _ = server_ch;
+
+    // The path reorders by `delay`: packet "a" arrives that long after "b".
+    pair.client_send(client_ch, s).write(b"a").unwrap();
+    pair.client.drive(pair.time, pair.server.addr);
+    pair.client.delay_outbound();
+    pair.client_send(client_ch, s).write(b"b").unwrap();
+    pair.drive_client();
+    pair.drive_server();
+    pair.time += delay;
+    pair.client.finish_delay();
+    pair.drive_client();
+    pair.drive_server();
+    pair.drive();
+
+    // A key update, and a packet of the old phase as late as that.
+    pair.client_send(client_ch, s).write(b"c").unwrap();
+    pair.client.drive(pair.time, pair.server.addr);
+    pair.client.delay_outbound();
+    pair.client_conn_mut(client_ch).force_key_update();
+    pair.client_send(client_ch, s).write(b"d").unwrap();
+    pair.drive_client();
+    pair.drive_server();
+    pair.time += delay - Duration::from_millis(10);
+    pair.drive_server();
+    pair.client.finish_delay();
+    pair.drive_client();
+    pair.drive_server();
+    pair.drive();
+
+    let stats = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(
+        stats.lost_packets, stats.spurious_losses,
+        "a packet of the old key phase, reordered no more than the path had shown, was lost: the receiver had dropped the old keys"
+    );
+}
+
 #[test]
 fn key_update_reordered() {
     let _guard = subscribe();

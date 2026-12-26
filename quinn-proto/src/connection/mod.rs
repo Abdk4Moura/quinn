@@ -160,6 +160,10 @@ pub struct Connection {
     key_phase: bool,
     /// How many packets are in the current key phase. Used only for `Data` space.
     key_phase_size: u64,
+    /// The longest a 1-RTT packet arrived behind one numbered after it: the
+    /// reordering measured on the path the peer's packets take. The old
+    /// keys are kept at least three times as long ([`Self::set_key_discard_timer`]).
+    rx_reorder: Duration,
     /// Transport parameters set by the peer
     peer_params: TransportParameters,
     /// Source ConnectionId of the first packet received from the peer
@@ -306,6 +310,7 @@ impl Connection {
             // response. Inspired by quic-go's similar behavior of performing the first key update
             // at the 100th short-header packet.
             key_phase_size: rng.random_range(10..1000),
+            rx_reorder: Duration::ZERO,
             peer_params: TransportParameters::default(),
             orig_rem_cid: rem_cid,
             initial_dst_cid: init_cid,
@@ -1677,8 +1682,14 @@ impl Connection {
                 .expect("update not acknowledged yet")
                 .1
         };
-        self.timers
-            .set(Timer::KeyDiscard, start + self.pto(space) * 3);
+        // RFC 9001 6.5 keeps them three PTOs; a receiver that sends only
+        // acknowledgements takes few RTT samples, and its PTO can stay at
+        // the handshake's long after the path got slower, so the old keys
+        // also outlive three times the reordering measured on the path: a
+        // packet of the old phase reordered no more than the path has shown
+        // still authenticates.
+        let keep = (self.pto(space) * 3).max(self.rx_reorder * 3);
+        self.timers.set(Timer::KeyDiscard, start + keep);
     }
 
     fn on_loss_detection_timeout(&mut self, now: Instant) {
@@ -2085,6 +2096,11 @@ impl Connection {
             }
         }
         let space = &mut self.spaces[space_id];
+        if space_id == SpaceId::Data {
+            if let Some(behind) = space.pending_acks.arrived_behind(packet, now) {
+                self.rx_reorder = self.rx_reorder.max(behind);
+            }
+        }
         space.pending_acks.insert_one(packet, now);
         if packet >= space.rx_packet {
             space.rx_packet = packet;

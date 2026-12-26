@@ -764,6 +764,14 @@ impl PendingAcks {
         self.unreported_late.clear();
     }
 
+    /// How long after the largest packet received so far `packet` arrived,
+    /// when it is numbered below it (it was reordered on the way).
+    pub(super) fn arrived_behind(&self, packet: u64, now: Instant) -> Option<Duration> {
+        self.largest_packet
+            .filter(|(pn, _)| packet < *pn)
+            .map(|(_, at)| now.saturating_duration_since(at))
+    }
+
     /// Insert one packet that needs to be acknowledged
     pub(super) fn insert_one(&mut self, packet: u64, now: Instant) {
         if self.largest_packet.is_some_and(|(pn, _)| packet < pn) {

@@ -612,6 +612,11 @@ pub(super) struct PendingAcks {
     largest_ack_eliciting_packet: Option<u64>,
     /// The largest acknowledged packet number sent in an ACK frame
     largest_acked: Option<u64>,
+    /// Packets received below the largest one since the last ACK frame was
+    /// sent (reordered on the way): no ACK frame has reported them, so the
+    /// acknowledgement of an earlier frame never forgets them
+    /// ([`PendingAcks::subtract_below`]).
+    unreported_late: Vec<u64>,
 }
 
 impl PendingAcks {
@@ -627,6 +632,7 @@ impl PendingAcks {
             largest_packet: None,
             largest_ack_eliciting_packet: None,
             largest_acked: None,
+            unreported_late: Vec::new(),
         }
     }
 
@@ -755,10 +761,17 @@ impl PendingAcks {
         self.non_ack_eliciting_since_last_ack_sent = 0;
         self.earliest_ack_eliciting_since_last_ack_sent = None;
         self.largest_acked = self.largest_ack_eliciting_packet;
+        self.unreported_late.clear();
     }
 
     /// Insert one packet that needs to be acknowledged
     pub(super) fn insert_one(&mut self, packet: u64, now: Instant) {
+        if self.largest_packet.is_some_and(|(pn, _)| packet < pn) {
+            if self.unreported_late.len() >= MAX_ACK_BLOCKS {
+                self.unreported_late.remove(0);
+            }
+            self.unreported_late.push(packet);
+        }
         self.ranges.insert_one(packet);
 
         if self.largest_packet.is_none_or(|(pn, _)| packet > pn) {
@@ -770,9 +783,16 @@ impl PendingAcks {
         }
     }
 
-    /// Remove ACKs of packets numbered at or below `max` from the set of pending ACKs
+    /// Remove ACKs of packets numbered at or below `max` from the set of pending ACKs: the peer
+    /// acknowledged a packet whose ACK frame's largest was `max`, so it has every ACK that frame
+    /// reported. A packet that arrived late, after the last ACK frame was sent, was in none of
+    /// them and stays: forgetting it would leave the peer to declare it lost though it arrived,
+    /// a reordering read as a real loss (its congestion cut then never undone).
     pub(super) fn subtract_below(&mut self, max: u64) {
         self.ranges.remove(0..(max + 1));
+        for &pn in self.unreported_late.iter().filter(|pn| **pn <= max) {
+            self.ranges.insert_one(pn);
+        }
     }
 
     /// Returns the set of currently pending ACK ranges
@@ -1077,6 +1097,32 @@ mod test {
         acks.insert_one(2, t3);
         acks.packet_received(t3, 2, true, &dedup);
         assert_eq!(acks.ack_delay(t3), Duration::from_millis(5));
+    }
+
+    /// A packet that arrives after the last ACK frame was sent (reordered on
+    /// the way) is in no ACK frame yet. When the peer acknowledges a packet
+    /// that carried an earlier ACK frame, everything that frame reported may
+    /// be forgotten (RFC 9000 13.2.4), but not this one: the peer would never
+    /// learn it arrived, and would take a reordering for a real loss.
+    #[test]
+    fn a_packet_no_ack_frame_reported_outlives_the_ack_of_an_earlier_frame() {
+        let mut acks = PendingAcks::new();
+        let now = Instant::now();
+        for pn in (0..=10).filter(|pn| *pn != 5) {
+            acks.insert_one(pn, now);
+        }
+        // An ACK frame reports 0..=4 and 6..=10.
+        acks.acks_sent();
+        // 5 arrives, late.
+        acks.insert_one(5, now);
+        // The peer acknowledges the packet that carried that frame.
+        acks.subtract_below(10);
+        assert!(acks.ranges().contains(5), "5 was forgotten before any ACK frame reported it");
+        assert!(!acks.ranges().contains(4), "what the frame reported is forgotten");
+        // Once a frame reports it, it may go like the rest.
+        acks.acks_sent();
+        acks.subtract_below(10);
+        assert!(acks.ranges().is_empty());
     }
 
     #[test]
